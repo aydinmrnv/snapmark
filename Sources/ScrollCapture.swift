@@ -41,10 +41,14 @@ final class ScrollCapture {
 
     private func run() {
         savedMouse = Geo.mouse()
-        hud = ScrollHUD(near: rect, on: screen) { [weak self] in self?.stop() }
+        hud = ScrollHUD(near: rect, on: screen,
+                        onDone: { [weak self] in self?.stop() },
+                        onRedo: { [weak self] in self?.discard(thenRecapture: true) },
+                        onCancel: { [weak self] in self?.discard(thenRecapture: false) })
         hud?.update(height: stitcher.height, manual: false)
         keyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] e in
-            if e.keyCode == 53 || e.keyCode == 36 { Task { @MainActor in self?.stop() } }
+            if e.keyCode == 36 { Task { @MainActor in self?.stop() } }
+            if e.keyCode == 53 { Task { @MainActor in self?.discard(thenRecapture: false) } }
         }
         Task { await loop() }
     }
@@ -99,12 +103,23 @@ final class ScrollCapture {
 
     private func stop() { stopped = true }
 
+    /// Cancel (✕ / Esc) or Redo: throw the frames away; Redo opens a fresh capture.
+    private var discarded = false
+    private var recapture = false
+    private func discard(thenRecapture: Bool) {
+        discarded = true; recapture = thenRecapture; stopped = true
+    }
+
     private func finish() {
         guard ScrollCapture.current === self else { return }
         ScrollCapture.current = nil
         if let m = keyMonitor { NSEvent.removeMonitor(m) }
         hud?.close()
         CGWarpMouseCursorPosition(savedMouse)
+        if discarded {
+            if recapture { DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { AppDelegate.shared.capture(.region) } }
+            return
+        }
         guard let img = stitcher.render() else { return }
         ScreenGrab.playShutter()
         let url = Library.shared.newURL()
@@ -248,11 +263,13 @@ struct Stitcher {
 
 final class ScrollHUD: NSPanel {
     private let label = NSTextField(labelWithString: "")
-    private let onStop: () -> Void
+    private let onDone: () -> Void
+    private let onRedo: () -> Void
+    private let onCancel: () -> Void
 
-    init(near r: CGRect, on screen: NSScreen, onStop: @escaping () -> Void) {
-        self.onStop = onStop
-        let size = NSSize(width: 330, height: 44)
+    init(near r: CGRect, on screen: NSScreen, onDone: @escaping () -> Void, onRedo: @escaping () -> Void, onCancel: @escaping () -> Void) {
+        self.onDone = onDone; self.onRedo = onRedo; self.onCancel = onCancel
+        let size = NSSize(width: 470, height: 54)
         // Below the selection if there's room, otherwise above, otherwise the screen's bottom corner.
         let sf = screen.frame
         let rBottom = Geo.primaryHeight - r.maxY, rTop = Geo.primaryHeight - r.minY
@@ -267,34 +284,44 @@ final class ScrollHUD: NSPanel {
         sharingType = .none          // keep the HUD out of the frames we grab
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
-        let bg = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
-        bg.material = .hudWindow; bg.state = .active; bg.appearance = NSAppearance(named: .vibrantDark)
-        bg.wantsLayer = true; bg.layer?.cornerRadius = 12
-        label.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        // Snagit's scrolling bar: [■ Done]  message  [↻] [✕] on a charcoal strip.
+        let bg = NSView(frame: NSRect(origin: .zero, size: size))
+        bg.wantsLayer = true
+        bg.layer?.backgroundColor = barBackground.cgColor
+        bg.layer?.cornerRadius = 7
+        bg.layer?.borderWidth = 0.5
+        bg.layer?.borderColor = NSColor.white.withAlphaComponent(0.1).cgColor
+        label.font = .systemFont(ofSize: 13, weight: .medium)
         label.textColor = .white
         label.lineBreakMode = .byTruncatingTail
-        let stop = NSButton(title: "Done", target: nil, action: nil)
-        stop.bezelStyle = .rounded
-        stop.bezelColor = accent
-        stop.target = self; stop.action = #selector(stopClicked)
-        let spin = NSProgressIndicator()
-        spin.style = .spinning; spin.controlSize = .small; spin.startAnimation(nil)
-        let row = NSStackView(views: [spin, label, stop])
-        row.spacing = 10
-        row.edgeInsets = NSEdgeInsets(top: 0, left: 14, bottom: 0, right: 10)
+        label.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let done = CaptureBarButton(symbol: nil, glyph: .done, title: "Done", fill: barBlue, target: self, action: #selector(doneClicked))
+        done.toolTip = "Finish and open in the editor (Return)"
+        let redo = CaptureBarButton(symbol: "arrow.clockwise", fill: barGray, target: self, action: #selector(redoClicked))
+        redo.toolTip = "Start over with a new selection"
+        let cancel = CaptureBarButton(symbol: "xmark", fill: barGray, target: self, action: #selector(cancelClicked))
+        cancel.toolTip = "Cancel (Esc)"
+        let row = NSStackView(views: [done, label, redo, cancel])
+        row.spacing = 6
+        row.setCustomSpacing(16, after: done)
+        row.setCustomSpacing(12, after: label)
+        row.edgeInsets = NSEdgeInsets(top: 6, left: 6, bottom: 6, right: 6)
         row.frame = bg.bounds
         row.autoresizingMask = [.width, .height]
-        label.setContentHuggingPriority(.defaultLow, for: .horizontal)
         bg.addSubview(row)
         contentView = bg
         orderFrontRegardless()
     }
 
     func update(height: Int, manual: Bool) {
-        label.stringValue = manual ? "Scroll down yourself · \(height) px" : "Scrolling… \(height) px · Esc to stop"
+        let px = NumberFormatter.localizedString(from: NSNumber(value: height), number: .decimal)
+        label.stringValue = manual ? "Scroll down to keep capturing  ·  \(px) px" : "Scrolling…  \(px) px"
     }
 
-    @objc private func stopClicked() { onStop() }
+    @objc private func doneClicked() { onDone() }
+    @objc private func redoClicked() { onRedo() }
+    @objc private func cancelClicked() { onCancel() }
 }
 
 // MARK: - Self-test (--test-stitch in out): simulate scrolling over a tall image with a sticky header.

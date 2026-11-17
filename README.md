@@ -7,10 +7,10 @@ A fast, free screenshot and markup tool for macOS, inspired by the Snagit workfl
 ## Features
 
 - **Smart capture** (⌃⇧1): hover to snap to windows, panels and buttons (scroll to pick a bigger area), or drag a region. A magnifier shows exact pixels and color; the toolbar under the selection lets you type an exact size. Arrows nudge, ⌥-arrows resize.
-- **Scrolling capture** (S, or the Scrolling button): Snapmark scrolls the page and stitches it into one tall image, keeping sticky headers once. If an app ignores automatic scrolling, just scroll it yourself and press Done.
+- **Scrolling capture** (S, the Scrolling button, or the amber arrow on the bottom of a hovered window): Snapmark scrolls the page and stitches it into one tall image, keeping sticky headers once. If an app ignores automatic scrolling, just scroll it yourself. Done (or Return) finishes, Esc cancels.
 - **Fast**: the capture screen appears in about 0.1 s and captures open in the editor in under 0.1 s.
 - **Window** (⌃⇧2) and **full screen** (⌃⇧3) capture, plus a 3-second delay.
-- **Editor**: arrow, text, callout, shapes, numbered steps, highlight, blur, pixelate, redact, spotlight, magnify, stamps, crop, color picker.
+- **Editor**: Snagit-style layout (Editor / Library / Capture / Create tabs, tools across the top, Properties and Effects in the sidebar, recent captures along the bottom). Tools: arrow, text, callout, shapes, numbered steps, highlight, blur, pixelate, redact, spotlight, magnify, stamps, crop, color picker.
 - **Hide or show the mouse cursor** after capture.
 - **Grab Text**: on-device OCR copies all text in a capture.
 - **Pin**: float a screenshot above every window.

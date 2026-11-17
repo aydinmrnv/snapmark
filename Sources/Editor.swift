@@ -1086,6 +1086,66 @@ final class ToolButton: NSButton {
     }
 }
 
+/// Icon-over-label button for the editor's top-left tabs (Editor, Library, Capture, Create).
+class NavButton: NSButton {
+    let label: String
+    let symbol: NSImage?
+    var iconTint: NSColor?
+    var isCurrent = false { didSet { needsDisplay = true } }
+    var labelSize: CGFloat { 10.5 }
+    private var hovering = false { didSet { needsDisplay = true } }
+
+    init(label: String, symbol: String, target: AnyObject, action: Selector, width: CGFloat = 56) {
+        self.label = label
+        self.symbol = ToolButton.symbolImage(symbol)
+        super.init(frame: .zero)
+        self.target = target; self.action = action
+        title = ""; isBordered = false
+        setAccessibilityLabel(label)
+        translatesAutoresizingMaskIntoConstraints = false
+        widthAnchor.constraint(greaterThanOrEqualToConstant: width).isActive = true
+        heightAnchor.constraint(equalToConstant: 50).isActive = true
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override var isFlipped: Bool { true }
+    override func updateTrackingAreas() {
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect], owner: self))
+    }
+    override func mouseEntered(with event: NSEvent) { hovering = true }
+    override func mouseExited(with event: NSEvent) { hovering = false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let bg = NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 2), xRadius: 7, yRadius: 7)
+        if isCurrent { NSColor.labelColor.withAlphaComponent(0.1).setFill(); bg.fill() }
+        else if hovering { NSColor.labelColor.withAlphaComponent(0.06).setFill(); bg.fill() }
+        let fg: NSColor = .labelColor
+        if let sym = symbol {
+            let box = CGRect(x: bounds.midX - 11, y: 7, width: 22, height: 20)
+            let sz = sym.size, k = min(box.width / max(sz.width, 1), box.height / max(sz.height, 1), 1)
+            let d = CGSize(width: sz.width * k, height: sz.height * k)
+            let tint = iconTint ?? fg
+            let tinted = NSImage(size: sz, flipped: false) { rr in sym.draw(in: rr); tint.set(); rr.fill(using: .sourceAtop); return true }
+            tinted.draw(in: CGRect(x: box.midX - d.width / 2, y: box.midY - d.height / 2, width: d.width, height: d.height),
+                        from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        }
+        let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: labelSize, weight: isCurrent ? .semibold : .medium), .foregroundColor: fg]
+        let w = (label as NSString).size(withAttributes: attrs).width
+        (label as NSString).draw(at: CGPoint(x: bounds.midX - w / 2, y: 31), withAttributes: attrs)
+    }
+}
+
+/// Bottom-of-sidebar page switch (Effects / Properties), as in Snagit.
+final class SideTab: NavButton {
+    override func draw(_ dirtyRect: NSRect) {
+        if isCurrent {
+            NSColor.controlAccentColor.setFill()
+            NSBezierPath(rect: CGRect(x: 10, y: 0, width: bounds.width - 20, height: 2.5)).fill()
+        }
+        super.draw(dirtyRect)
+    }
+}
+
 /// One-click style preset; draws a sample of the current tool in that style.
 final class StyleTile: NSButton {
     let style: (NSColor, CGFloat)
@@ -1203,6 +1263,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
     var stylesGrid: NSStackView!
     var stylesTitle: NSTextField!
     var trayStack: NSStackView!
+    var sidePages: [NSView] = []
+    var sideTabs: [SideTab] = []
     var undoStack: [Snapshot] = []
     var redoStack: [Snapshot] = []
     var dirty = false
@@ -1286,20 +1348,16 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         top.material = .titlebar; top.blendingMode = .withinWindow
         top.translatesAutoresizingMaskIntoConstraints = false
 
-        let captureB = NSButton(title: "Capture", image: NSImage(systemSymbolName: "camera.viewfinder", accessibilityDescription: nil)!,
-                                target: self, action: #selector(newCapture(_:)))
-        captureB.imagePosition = .imageLeading
-        captureB.bezelStyle = .rounded
-        captureB.controlSize = .large
-        captureB.bezelColor = NSColor(red: 0.9, green: 0.22, blue: 0.2, alpha: 1)
-        captureB.contentTintColor = .white
+        let editorTab = NavButton(label: "Editor", symbol: "square.and.pencil", target: self, action: #selector(showEditorTab(_:)))
+        editorTab.isCurrent = true
+        editorTab.toolTip = "Edit captures"
+        let libraryB = NavButton(label: "Library", symbol: "square.grid.3x3.fill", target: self, action: #selector(openLibrary(_:)))
+        libraryB.toolTip = "All your captures"
+        let captureB = NavButton(label: "Capture", symbol: "record.circle", target: self, action: #selector(newCapture(_:)))
+        captureB.iconTint = NSColor(red: 0.9, green: 0.18, blue: 0.16, alpha: 1)
         captureB.toolTip = "New capture (⌃⇧1)"
-
-        let libraryB = NSButton(title: "Library", image: NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: nil)!,
-                                target: self, action: #selector(openLibrary(_:)))
-        libraryB.imagePosition = .imageLeading
-        libraryB.bezelStyle = .rounded
-        libraryB.controlSize = .large
+        let createB = NavButton(label: "Create", symbol: "plus.circle.fill", target: self, action: #selector(showCreateMenu(_:)))
+        createB.toolTip = "New image from the clipboard or a blank canvas"
 
         let order: [Tool] = [.select, .arrow, .text, .callout, .rect, .step, .highlight, .softblur, .redact, .magnify, .stamp, .crop]
         toolButtons = order.map { ToolButton(tool: $0, label: EditorWindowController.shortLabel($0), target: self, action: #selector(toolClicked(_:))) }
@@ -1326,7 +1384,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         shareButton.bezelColor = .controlAccentColor
         shareButton.contentTintColor = .white
 
-        let leftGroup = NSStackView(views: [captureB, libraryB]); leftGroup.spacing = 6
+        let leftGroup = NSStackView(views: [editorTab, libraryB, captureB, createB]); leftGroup.spacing = 0
         let textB = iconButton("text.viewfinder", #selector(grabText(_:)), "Grab Text: copy all text in the image (⇧⌘T)")
         let pinB = iconButton("pin", #selector(pinToScreen(_:)), "Pin: float this image above all windows (⇧⌘P)")
         let rightGroup = NSStackView(views: [undoB, redoB, textB, pinB, drag, copyB, shareButton]); rightGroup.spacing = 6
@@ -1401,18 +1459,23 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         ])
         fxGrid.rowSpacing = 4; fxGrid.columnSpacing = 6
 
-        let sideStack = NSStackView(views: [
+        let propsPage = NSStackView(views: [
             stylesTitle, stylesGrid,
             divider(), sectionLabel("COLOR"), swRow1, swRow2,
             sectionLabel("THICKNESS / SIZE"), widthRow,
             cropButton, cursorButton,
-            divider(), sectionLabel("IMAGE EFFECTS"), fxGrid,
         ])
+        propsPage.orientation = .vertical; propsPage.alignment = .leading; propsPage.spacing = 8
+        propsPage.setCustomSpacing(4, after: stylesTitle)
+        let fxPage = NSStackView(views: [sectionLabel("EFFECTS"), fxGrid])
+        fxPage.orientation = .vertical; fxPage.alignment = .leading; fxPage.spacing = 8
+        fxPage.isHidden = true
+        sidePages = [propsPage, fxPage]
+        let sideStack = NSStackView(views: [propsPage, fxPage])
         sideStack.orientation = .vertical
         sideStack.alignment = .leading
         sideStack.spacing = 8
         sideStack.edgeInsets = NSEdgeInsets(top: 14, left: 14, bottom: 14, right: 14)
-        sideStack.setCustomSpacing(4, after: stylesTitle)
         let sideScroll = NSScrollView()
         sideScroll.drawsBackground = false
         sideScroll.hasVerticalScroller = true
@@ -1424,6 +1487,18 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         sideScroll.documentView = sideDoc
         sideScroll.translatesAutoresizingMaskIntoConstraints = false
         side.addSubview(sideScroll)
+        let fxTab = SideTab(label: "Effects", symbol: "wand.and.stars", target: self, action: #selector(sideTabClicked(_:)))
+        fxTab.tag = 1
+        let propTab = SideTab(label: "Properties", symbol: "gearshape", target: self, action: #selector(sideTabClicked(_:)))
+        propTab.tag = 0
+        propTab.isCurrent = true
+        sideTabs = [propTab, fxTab]
+        let tabBar = NSStackView(views: [fxTab, propTab])
+        tabBar.distribution = .fillEqually
+        tabBar.spacing = 0
+        tabBar.translatesAutoresizingMaskIntoConstraints = false
+        let tabLine = NSBox(); tabLine.boxType = .separator; tabLine.translatesAutoresizingMaskIntoConstraints = false
+        side.addSubview(tabBar); side.addSubview(tabLine)
 
         // ── Status strip + recent tray ─────────────────────────────
         status = NSTextField(labelWithString: "")
@@ -1505,7 +1580,14 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
             sideScroll.topAnchor.constraint(equalTo: side.topAnchor),
             sideScroll.leadingAnchor.constraint(equalTo: side.leadingAnchor),
             sideScroll.trailingAnchor.constraint(equalTo: side.trailingAnchor),
-            sideScroll.bottomAnchor.constraint(equalTo: side.bottomAnchor),
+            sideScroll.bottomAnchor.constraint(equalTo: tabLine.topAnchor),
+            tabLine.leadingAnchor.constraint(equalTo: side.leadingAnchor),
+            tabLine.trailingAnchor.constraint(equalTo: side.trailingAnchor),
+            tabLine.bottomAnchor.constraint(equalTo: tabBar.topAnchor),
+            tabBar.leadingAnchor.constraint(equalTo: side.leadingAnchor),
+            tabBar.trailingAnchor.constraint(equalTo: side.trailingAnchor),
+            tabBar.bottomAnchor.constraint(equalTo: side.bottomAnchor),
+            tabBar.heightAnchor.constraint(equalToConstant: 46),
             sideDoc.widthAnchor.constraint(equalToConstant: sideW),
             sideStack.topAnchor.constraint(equalTo: sideDoc.topAnchor),
             sideStack.leadingAnchor.constraint(equalTo: sideDoc.leadingAnchor),
@@ -1889,6 +1971,50 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc func newCapture(_ s: Any?) { AppDelegate.shared.capture(.region) }
+    @objc func showEditorTab(_ s: Any?) { window?.makeFirstResponder(canvas) }
+
+    @objc func sideTabClicked(_ s: SideTab) { showSidePage(s.tag) }
+    func showSidePage(_ i: Int) {
+        for (n, p) in sidePages.enumerated() { p.isHidden = n != i }
+        for t in sideTabs { t.isCurrent = t.tag == i }
+    }
+
+    @objc func showCreateMenu(_ s: NSButton) {
+        let m = NSMenu()
+        let clip = NSMenuItem(title: "New Image from Clipboard", action: #selector(createFromClipboard(_:)), keyEquivalent: "")
+        clip.target = self
+        clip.isEnabled = NSImage(pasteboard: .general) != nil
+        m.autoenablesItems = false
+        m.addItem(clip)
+        for (title, size) in [("New Blank Image  1280 × 720", CGSize(width: 1280, height: 720)), ("New Blank Image  1920 × 1080", CGSize(width: 1920, height: 1080)),
+                              ("New Blank Image  800 × 800", CGSize(width: 800, height: 800))] {
+            let i = NSMenuItem(title: title, action: #selector(createBlank(_:)), keyEquivalent: "")
+            i.target = self; i.representedObject = NSValue(size: size)
+            m.addItem(i)
+        }
+        m.popUp(positioning: nil, at: NSPoint(x: 0, y: s.bounds.height + 4), in: s)
+    }
+
+    @objc func createFromClipboard(_ s: Any?) {
+        guard let img = NSImage(pasteboard: .general), let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else { NSSound.beep(); return }
+        let scale = max(1, CGFloat(cg.width) / max(img.size.width, 1))
+        openNew(cg, scale: scale)
+    }
+
+    @objc func createBlank(_ s: NSMenuItem) {
+        guard let size = (s.representedObject as? NSValue)?.sizeValue,
+              let ctx = CGContext(data: nil, width: Int(size.width), height: Int(size.height), bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+        ctx.setFillColor(.white); ctx.fill(CGRect(origin: .zero, size: size))
+        if let cg = ctx.makeImage() { openNew(cg, scale: 1) }
+    }
+
+    private func openNew(_ cg: CGImage, scale: CGFloat) {
+        let url = Library.shared.newURL()
+        Renderer.write(cg, to: url, type: .png, scale: scale)
+        Library.shared.reload()
+        AppDelegate.shared.openEditor(url, preloaded: ImageDoc(base: cg, scale: scale))
+    }
     @objc func openLibrary(_ s: Any?) { AppDelegate.shared.showLibrary() }
 
     @objc func toggleCursor(_ s: NSButton) {
@@ -2057,7 +2183,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
 
     @objc func share(_ s: Any?) {
         guard save() else { return }
-        NSSharingServicePicker(items: [url]).show(relativeTo: shareButton.bounds, of: shareButton, preferredEdge: .minY)
+        NSSharingServicePicker(items: [url as URL]).show(relativeTo: shareButton.bounds, of: shareButton, preferredEdge: .minY)
     }
 
     // MARK: Zoom

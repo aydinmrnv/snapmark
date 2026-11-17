@@ -29,7 +29,11 @@ enum Geo {
     }
 }
 
-let accent = NSColor(red: 1.0, green: 0.47, blue: 0.12, alpha: 1)
+/// Capture-screen colors, matched to Snagit's: amber crosshair/outline, blue action buttons, charcoal bars.
+let accent = NSColor(srgbRed: 0.98, green: 0.64, blue: 0.06, alpha: 1)
+let barBlue = NSColor(srgbRed: 0.12, green: 0.51, blue: 0.85, alpha: 1)
+let barGray = NSColor(srgbRed: 0.24, green: 0.25, blue: 0.28, alpha: 1)
+let barBackground = NSColor(srgbRed: 0.13, green: 0.14, blue: 0.16, alpha: 0.97)
 
 final class CaptureSession {
     static var current: CaptureSession?
@@ -297,8 +301,20 @@ final class CaptureSession {
         if case .hover = phase { scheduleHover() } else { redraw() }
     }
 
+    /// Where the amber "scroll and capture everything" arrow sits for a hovered area (nil if the area is too small).
+    static func scrollArrowCenter(for r: CGRect) -> CGPoint? {
+        guard r.width >= 220, r.height >= 220 else { return nil }
+        return CGPoint(x: r.midX, y: r.maxY - 30)
+    }
+
     func mouseDown(_ p: CGPoint, clickCount: Int) {
         mouse = p
+        if case .hover = phase, kind == .smart, let r = hoverRect, let c = CaptureSession.scrollArrowCenter(for: r), hypot(p.x - c.x, p.y - c.y) <= 17 {
+            selectionScreen = Geo.screen(at: p)
+            selection = clip(r)
+            finish(.scroll)
+            return
+        }
         if case .adjusting = phase {
             if let h = handle(at: p) { activeHandle = h; return }
             if selection.contains(p) {
@@ -683,16 +699,20 @@ final class OverlayView: NSView, NSTextFieldDelegate {
     private let dims = (0..<4).map { _ in CALayer() }          // top, bottom, left, right
     private let edges = (0..<4).map { _ in CAShapeLayer() }    // dashed / solid outline, one thin layer per side
     private let handles = (0..<8).map { _ in CALayer() }
-    private let hLine = CALayer()
-    private let vLine = CALayer()
-    private let label = CALayer()
-    private let hint = CALayer()
+    private let hLine = CAShapeLayer()
+    private let vLine = CAShapeLayer()
     private let loupe = CALayer()
     private let loupeImage = CALayer()
     private let loupeGrid = CAShapeLayer()
-    private let loupeInfo = CALayer()
-    private let swatch = CALayer()
-    private var labelText = "", infoText = ""
+    private let loupeCross = CAShapeLayer()
+    private let loupeFooter = CALayer()
+    private let scrollArrow = CALayer()
+    private let scrollTip = CALayer()
+    private var footerKey = "", tipText = ""
+    // Magnifier: 15×15 screen pixels at 8 points each, like Snagit's gridded loupe.
+    private let cells: CGFloat = 15, cell: CGFloat = 8
+    private var loupeSize: CGFloat { cells * cell }
+    private let footerH: CGFloat = 40
     private var wField: NSTextField?, hField: NSTextField?
 
     init(session: CaptureSession, screen: NSScreen) {
@@ -713,38 +733,91 @@ final class OverlayView: NSView, NSTextFieldDelegate {
         let ac = accent.cgColor
         let noAnim: [String: any CAAction] = ["position": NSNull(), "bounds": NSNull(), "path": NSNull(), "contents": NSNull(),
                                              "hidden": NSNull(), "frame": NSNull(), "backgroundColor": NSNull(), "lineDashPattern": NSNull()]
-        for d in dims { d.backgroundColor = NSColor.black.withAlphaComponent(0.4).cgColor }
+        for d in dims { d.backgroundColor = NSColor.black.withAlphaComponent(0.45).cgColor }
         for e in edges { e.strokeColor = ac; e.fillColor = nil }
         for h in handles {
-            h.backgroundColor = NSColor.white.cgColor
-            h.borderColor = ac; h.borderWidth = 1.5
-            h.bounds = CGRect(x: 0, y: 0, width: 9, height: 9)
-            h.shadowOpacity = 0.35; h.shadowRadius = 1.5; h.shadowOffset = .zero
+            h.backgroundColor = ac
+            h.borderColor = NSColor.white.cgColor; h.borderWidth = 1
+            h.bounds = CGRect(x: 0, y: 0, width: 8, height: 8)
+            h.shadowOpacity = 0.4; h.shadowRadius = 1.5; h.shadowOffset = .zero
         }
-        hLine.backgroundColor = accent.withAlphaComponent(0.85).cgColor
-        vLine.backgroundColor = accent.withAlphaComponent(0.85).cgColor
-        loupe.cornerRadius = 62; loupe.masksToBounds = true
-        loupe.borderColor = NSColor.white.cgColor; loupe.borderWidth = 3
+        // Full-screen dashed crosshair.
+        for (l, horizontal) in [(hLine, true), (vLine, false)] {
+            l.strokeColor = ac; l.fillColor = nil; l.lineWidth = 1; l.lineDashPattern = [6, 4]
+            let p = CGMutablePath()
+            if horizontal { l.bounds = CGRect(x: 0, y: 0, width: bounds.width, height: 1); p.move(to: CGPoint(x: 0, y: 0.5)); p.addLine(to: CGPoint(x: bounds.width, y: 0.5)) }
+            else { l.bounds = CGRect(x: 0, y: 0, width: 1, height: bounds.height); p.move(to: CGPoint(x: 0.5, y: 0)); p.addLine(to: CGPoint(x: 0.5, y: bounds.height)) }
+            l.path = p
+            l.anchorPoint = .zero
+        }
+        // Magnifier: round pixel grid with an amber cross, sitting on a dark tab that shows the size.
+        let L = loupeSize
+        loupe.bounds = CGRect(x: 0, y: 0, width: L, height: L)
+        loupe.cornerRadius = L / 2; loupe.masksToBounds = true
+        loupe.borderColor = NSColor(white: 0.85, alpha: 1).cgColor; loupe.borderWidth = 2
         loupe.backgroundColor = NSColor.black.cgColor
         loupeImage.magnificationFilter = .nearest
         loupe.addSublayer(loupeImage)
-        loupeGrid.strokeColor = accent.cgColor; loupeGrid.fillColor = nil; loupeGrid.lineWidth = 1.5
+        let grid = CGMutablePath()
+        for i in 1..<Int(cells) {
+            let v = CGFloat(i) * cell
+            grid.move(to: CGPoint(x: v, y: 0)); grid.addLine(to: CGPoint(x: v, y: L))
+            grid.move(to: CGPoint(x: 0, y: v)); grid.addLine(to: CGPoint(x: L, y: v))
+        }
+        loupeGrid.frame = loupe.bounds; loupeGrid.path = grid
+        loupeGrid.strokeColor = NSColor(white: 0.6, alpha: 0.35).cgColor; loupeGrid.lineWidth = 0.5
         loupe.addSublayer(loupeGrid)
-        swatch.cornerRadius = 3; swatch.borderColor = NSColor.white.cgColor; swatch.borderWidth = 1
-        let all: [CALayer] = dims + edges + handles + [hLine, vLine, label, hint, loupe, loupeInfo, swatch]
+        let c0 = floor(cells / 2) * cell, c1 = c0 + cell, mid = c0 + cell / 2
+        let cross = CGMutablePath()
+        cross.move(to: CGPoint(x: mid, y: 0)); cross.addLine(to: CGPoint(x: mid, y: c0 - 1))
+        cross.move(to: CGPoint(x: mid, y: c1 + 1)); cross.addLine(to: CGPoint(x: mid, y: L))
+        cross.move(to: CGPoint(x: 0, y: mid)); cross.addLine(to: CGPoint(x: c0 - 1, y: mid))
+        cross.move(to: CGPoint(x: c1 + 1, y: mid)); cross.addLine(to: CGPoint(x: L, y: mid))
+        cross.addRect(CGRect(x: c0, y: c0, width: cell, height: cell))
+        loupeCross.frame = loupe.bounds; loupeCross.path = cross
+        loupeCross.strokeColor = ac; loupeCross.fillColor = nil; loupeCross.lineWidth = 2
+        loupe.addSublayer(loupeCross)
+        loupeFooter.shadowOpacity = 0.35; loupeFooter.shadowRadius = 4; loupeFooter.shadowOffset = CGSize(width: 0, height: -1)
+        scrollArrow.contents = OverlayView.arrowBadge(scale: scale)
+        scrollArrow.bounds = CGRect(x: 0, y: 0, width: 34, height: 34)
+        scrollArrow.shadowOpacity = 0.4; scrollArrow.shadowRadius = 3; scrollArrow.shadowOffset = CGSize(width: 0, height: -1)
+        let all: [CALayer] = dims + edges + handles + [hLine, vLine, scrollArrow, loupeFooter, loupe, scrollTip]
         for l in all {
             l.contentsScale = scale
             l.actions = noAnim
             root.addSublayer(l)
         }
-        for l in [loupeImage, loupeGrid] as [CALayer] { l.actions = noAnim }
-        let tip = session.kind == .window
-            ? "Click a window to capture it   ·   Esc to cancel"
-            : "Click to capture the highlighted area, or drag to select   ·   scroll to pick a bigger area   ·   Esc to cancel"
-        if let (img, sz) = OverlayView.pill(tip, font: .systemFont(ofSize: 13, weight: .medium), bg: NSColor.black.withAlphaComponent(0.72), scale: scale, radius: 14, padX: 14, padY: 6) {
-            hint.contents = img
-            hint.frame = CGRect(x: (bounds.width - sz.width) / 2, y: 52, width: sz.width, height: sz.height)
+        for l in [loupeImage, loupeGrid, loupeCross] as [CALayer] { l.actions = noAnim; l.contentsScale = scale }
+    }
+
+    /// Amber round button with a white down arrow (Snagit's "capture entire scrolling area" marker).
+    static func arrowBadge(scale: CGFloat) -> CGImage? {
+        let d: CGFloat = 34
+        return OverlayView.bitmap(CGSize(width: d, height: d), scale: scale) {
+            let r = CGRect(x: 0, y: 0, width: d, height: d)
+            accent.setFill(); NSBezierPath(ovalIn: r.insetBy(dx: 1, dy: 1)).fill()
+            NSColor.white.withAlphaComponent(0.9).setStroke()
+            let ring = NSBezierPath(ovalIn: r.insetBy(dx: 1.5, dy: 1.5)); ring.lineWidth = 1.5; ring.stroke()
+            NSColor.white.setFill()
+            let a = NSBezierPath()
+            a.move(to: CGPoint(x: d / 2 - 3.5, y: 26)); a.line(to: CGPoint(x: d / 2 + 3.5, y: 26))
+            a.line(to: CGPoint(x: d / 2 + 3.5, y: 16)); a.line(to: CGPoint(x: d / 2 + 9, y: 16))
+            a.line(to: CGPoint(x: d / 2, y: 7)); a.line(to: CGPoint(x: d / 2 - 9, y: 16))
+            a.line(to: CGPoint(x: d / 2 - 3.5, y: 16)); a.close(); a.fill()
         }
+    }
+
+    /// Draw into a retina bitmap (unflipped, points) and return it as a CGImage.
+    static func bitmap(_ size: CGSize, scale: CGFloat, _ body: () -> Void) -> CGImage? {
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(ceil(size.width * scale)), pixelsHigh: Int(ceil(size.height * scale)),
+                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                         colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return nil }
+        rep.size = size
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        body()
+        NSGraphicsContext.restoreGraphicsState()
+        return rep.cgImage
     }
 
     // Convert flipped (top-left) local rects/points into the unflipped layer space.
@@ -796,8 +869,6 @@ final class OverlayView: NSView, NSTextFieldDelegate {
 
         // Dim everything except the focus rect, using four solid layers around it.
         let f = focus.map(local).flatMap { $0.intersects(bounds) ? $0.intersection(bounds) : nil }
-        let dimAlpha: CGFloat = isSelection ? 0.5 : 0.35
-        for d in dims { d.backgroundColor = NSColor.black.withAlphaComponent(dimAlpha).cgColor }
         if let f {
             dims[0].frame = fy(CGRect(x: 0, y: 0, width: bounds.width, height: f.minY))
             dims[1].frame = fy(CGRect(x: 0, y: f.maxY, width: bounds.width, height: bounds.height - f.maxY))
@@ -808,9 +879,9 @@ final class OverlayView: NSView, NSTextFieldDelegate {
             for d in dims.dropFirst() { d.frame = .zero }
         }
 
-        // Outline: dashed while hovering (like a marquee), solid once selected.
+        // Outline: amber dashes around the hovered area and the selection.
         if let f {
-            let lw: CGFloat = isSelection ? 1.5 : 2.5
+            let lw: CGFloat = isSelection ? 2 : 3
             let r = f.insetBy(dx: -lw / 2, dy: -lw / 2)
             let sides: [(CGPoint, CGPoint)] = [
                 (CGPoint(x: r.minX, y: r.minY), CGPoint(x: r.maxX, y: r.minY)), (CGPoint(x: r.minX, y: r.maxY), CGPoint(x: r.maxX, y: r.maxY)),
@@ -824,21 +895,30 @@ final class OverlayView: NSView, NSTextFieldDelegate {
                 p.move(to: CGPoint(x: fa.x - box.minX, y: fa.y - box.minY)); p.addLine(to: CGPoint(x: fb.x - box.minX, y: fb.y - box.minY))
                 e.path = p
                 e.lineWidth = lw
-                e.lineDashPattern = isSelection ? nil : [7, 4]
+                e.lineDashPattern = isSelection ? [6, 4] : [8, 5]
                 e.isHidden = false
             }
-
-            let px = "\(Int((f.width * scale).rounded())) × \(Int((f.height * scale).rounded()))"
-            var text = px
-            if !isSelection, !session.hoverLabel.isEmpty { text = session.hoverLabel + "   " + px }
-            setPill(label, text: text, cache: &labelText, font: .monospacedDigitSystemFont(ofSize: 12, weight: .semibold), bg: accent)
-            var lr = CGRect(origin: CGPoint(x: f.minX, y: f.minY - 26 >= 4 ? f.minY - 26 : f.minY + 6), size: label.bounds.size)
-            lr.origin.x = min(max(4, lr.minX), bounds.maxX - lr.width - 4)
-            label.frame = fy(lr)
-            label.isHidden = adjusting   // the toolbar shows the size once a region is selected
         } else {
             edges.forEach { $0.isHidden = true }
-            label.isHidden = true
+        }
+
+        // Scrolling-capture arrow on the bottom edge of a tall hovered area.
+        if hovering, onThisScreen, session.kind == .smart, let r = session.hoverRect, let c = CaptureSession.scrollArrowCenter(for: r) {
+            let lc = local(c)
+            scrollArrow.position = fy(CGRect(origin: lc, size: .zero)).origin
+            scrollArrow.isHidden = false
+            let over = hypot(session.mouse.x - c.x, session.mouse.y - c.y) <= 17
+            scrollTip.isHidden = !over
+            if over {
+                if tipText.isEmpty, let (img, sz) = OverlayView.pill("Capture Entire Scrolling Area", font: .systemFont(ofSize: 12, weight: .medium),
+                                                                      bg: NSColor(white: 0.12, alpha: 0.92), scale: scale, radius: 4, padX: 8, padY: 4) {
+                    scrollTip.contents = img; scrollTip.bounds = CGRect(origin: .zero, size: sz); tipText = "x"
+                }
+                let s = scrollTip.bounds.size
+                scrollTip.frame = fy(CGRect(x: min(max(4, lc.x - s.width / 2), bounds.width - s.width - 4), y: lc.y - 17 - s.height - 6, width: s.width, height: s.height))
+            }
+        } else {
+            scrollArrow.isHidden = true; scrollTip.isHidden = true
         }
 
         // Square handles on corners and edges.
@@ -851,71 +931,74 @@ final class OverlayView: NSView, NSTextFieldDelegate {
         // Full-screen crosshair + magnifier
         let showCross = onThisScreen && !adjusting
         hLine.isHidden = !showCross; vLine.isHidden = !showCross
-        loupe.isHidden = !showCross || shot == nil; loupeInfo.isHidden = loupe.isHidden; swatch.isHidden = loupe.isHidden
-        hint.isHidden = !(hovering && onThisScreen)
+        loupe.isHidden = !showCross || shot == nil; loupeFooter.isHidden = loupe.isHidden
         if showCross {
             let m = local(session.mouse)
-            hLine.frame = fy(CGRect(x: 0, y: m.y.rounded(.down), width: bounds.width, height: 1))
-            vLine.frame = fy(CGRect(x: m.x.rounded(.down), y: 0, width: 1, height: bounds.height))
-            if shot != nil { updateLoupe(at: m) }
+            hLine.position = fy(CGRect(x: 0, y: m.y.rounded(.down), width: bounds.width, height: 1)).origin
+            vLine.position = fy(CGRect(x: m.x.rounded(.down), y: 0, width: 1, height: bounds.height)).origin
+            if shot != nil { updateLoupe(at: m, focus: f) }
         }
         if adjusting { syncSizeFields() }
     }
 
-    private func updateLoupe(at m: CGPoint) {
+    private func updateLoupe(at m: CGPoint, focus: CGRect?) {
         guard let shot else { return }
-        let span: CGFloat = 13, L: CGFloat = 124
-        let want = CGRect(x: (m.x - span / 2) * scale, y: (m.y - span / 2) * scale, width: span * scale, height: span * scale).integral
-        var o = CGPoint(x: m.x + 26, y: m.y + 26)
-        if o.x + L > bounds.maxX - 6 { o.x = m.x - 26 - L }
-        if o.y + L + 34 > bounds.maxY - 6 { o.y = m.y - 26 - L - 34 }
+        let L = loupeSize
+        // Placed down-right of the cursor, flipped to the other side near screen edges.
+        var o = CGPoint(x: m.x + 24, y: m.y + 24)
+        if o.x + L > bounds.maxX - 6 { o.x = m.x - 24 - L }
+        if o.y + L + footerH > bounds.maxY - 6 { o.y = m.y - 24 - L - footerH }
         let box = CGRect(origin: o, size: CGSize(width: L, height: L))
         loupe.frame = fy(box)
 
-        let pxSize = L / (span * scale)
-        var hex = ""
+        // 15×15 device pixels around the cursor, one 8pt cell each.
+        let half = floor(cells / 2)
+        let cx = (m.x * scale).rounded(.down), cy = (m.y * scale).rounded(.down)
+        let want = CGRect(x: cx - half, y: cy - half, width: cells, height: cells)
         if let crop = shot.cropping(to: want) {
             let got = want.intersection(CGRect(x: 0, y: 0, width: shot.width, height: shot.height))
-            let dst = CGRect(x: (got.minX - want.minX) * pxSize, y: (got.minY - want.minY) * pxSize,
-                             width: CGFloat(crop.width) * pxSize, height: CGFloat(crop.height) * pxSize)
+            let dst = CGRect(x: (got.minX - want.minX) * cell, y: (got.minY - want.minY) * cell,
+                             width: CGFloat(crop.width) * cell, height: CGFloat(crop.height) * cell)
             loupeImage.contents = crop
             loupeImage.frame = CGRect(x: dst.minX, y: L - dst.maxY, width: dst.width, height: dst.height)
         }
         // Color of the pixel under the cursor.
-        let cp = CGRect(x: (m.x * scale).rounded(.down), y: (m.y * scale).rounded(.down), width: 1, height: 1)
-        if let one = shot.cropping(to: cp) {
+        var hex = "", rgb: (CGFloat, CGFloat, CGFloat) = (0, 0, 0)
+        if let one = shot.cropping(to: CGRect(x: cx, y: cy, width: 1, height: 1)) {
             var d = [UInt8](repeating: 0, count: 4)
             if let ctx = CGContext(data: &d, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
                                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
                 ctx.draw(one, in: CGRect(x: 0, y: 0, width: 1, height: 1))
                 hex = String(format: "#%02X%02X%02X", d[0], d[1], d[2])
-                swatch.backgroundColor = CGColor(red: CGFloat(d[0]) / 255, green: CGFloat(d[1]) / 255, blue: CGFloat(d[2]) / 255, alpha: 1)
+                rgb = (CGFloat(d[0]) / 255, CGFloat(d[1]) / 255, CGFloat(d[2]) / 255)
             }
         }
-        if loupeGrid.path == nil {
-            let c = CGRect(x: L / 2 - pxSize / 2, y: L / 2 - pxSize / 2, width: pxSize, height: pxSize)
-            loupeGrid.frame = CGRect(x: 0, y: 0, width: L, height: L)
-            loupeGrid.path = CGPath(rect: c, transform: nil)
+        // Dark tab under the circle: size of what would be captured, then the pixel color.
+        let size: String = {
+            if case .dragging = session.phase { return "\(Int((session.selection.width * scale).rounded())) x \(Int((session.selection.height * scale).rounded()))" }
+            if let f = focus { return "\(Int((f.width * scale).rounded())) x \(Int((f.height * scale).rounded()))" }
+            return "\(Int(cx)), \(Int(cy))"
+        }()
+        let key = size + hex
+        if key != footerKey {
+            footerKey = key
+            let fs = CGSize(width: L, height: L / 2 + footerH)
+            loupeFooter.contents = OverlayView.bitmap(fs, scale: scale) {
+                NSColor(white: 0.17, alpha: 0.95).setFill()
+                NSBezierPath(roundedRect: CGRect(origin: .zero, size: fs), xRadius: 9, yRadius: 9).fill()
+                let a1: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold), .foregroundColor: NSColor.white]
+                let t1 = size as NSString, s1 = t1.size(withAttributes: a1)
+                t1.draw(at: CGPoint(x: (fs.width - s1.width) / 2, y: 20), withAttributes: a1)
+                let a2: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium), .foregroundColor: NSColor(white: 0.75, alpha: 1)]
+                let t2 = hex as NSString, s2 = t2.size(withAttributes: a2)
+                let x2 = (fs.width - s2.width + 14) / 2
+                t2.draw(at: CGPoint(x: x2, y: 5), withAttributes: a2)
+                NSColor(srgbRed: rgb.0, green: rgb.1, blue: rgb.2, alpha: 1).setFill()
+                let sw = NSBezierPath(roundedRect: CGRect(x: x2 - 14, y: 6.5, width: 10, height: 10), xRadius: 2, yRadius: 2)
+                sw.fill(); NSColor(white: 1, alpha: 0.6).setStroke(); sw.lineWidth = 0.75; sw.stroke()
+            }
         }
-
-        var info = "\(Int(m.x * scale)), \(Int(m.y * scale))   \(hex)"
-        if case .dragging = session.phase {
-            info = "\(Int((session.selection.width * scale).rounded())) × \(Int((session.selection.height * scale).rounded()))"
-        }
-        setPill(loupeInfo, text: info, cache: &infoText, font: .monospacedDigitSystemFont(ofSize: 11, weight: .semibold), bg: NSColor.black.withAlphaComponent(0.78))
-        let s = loupeInfo.bounds.size
-        let infoRect = CGRect(x: box.midX - s.width / 2 + 9, y: box.maxY + 8, width: s.width, height: s.height)
-        loupeInfo.frame = fy(infoRect)
-        swatch.frame = fy(CGRect(x: infoRect.minX - 18, y: infoRect.midY - 6, width: 12, height: 12))
-    }
-
-    private func setPill(_ layer: CALayer, text: String, cache: inout String, font: NSFont, bg: NSColor) {
-        guard text != cache else { return }
-        cache = text
-        if let (img, sz) = OverlayView.pill(text, font: font, bg: bg, scale: scale) {
-            layer.contents = img
-            layer.bounds = CGRect(origin: .zero, size: sz)
-        }
+        loupeFooter.frame = fy(CGRect(x: box.minX, y: box.midY, width: L, height: L / 2 + footerH))
     }
 
     static func pill(_ text: String, font: NSFont, bg: NSColor, scale: CGFloat, radius: CGFloat = 5, padX: CGFloat = 7, padY: CGFloat = 3) -> (CGImage, CGSize)? {
@@ -946,37 +1029,25 @@ final class OverlayView: NSView, NSTextFieldDelegate {
     }
 
     private func makeToolbar() -> NSView {
-        let bg = NSVisualEffectView()
-        bg.material = .hudWindow
-        bg.state = .active
-        bg.blendingMode = .withinWindow
+        // Snagit-style: a compact charcoal strip of square buttons. Blue = capture actions, gray = controls.
+        let bg = NSView()
         bg.wantsLayer = true
-        bg.layer?.cornerRadius = 12
+        bg.layer?.backgroundColor = barBackground.cgColor
+        bg.layer?.cornerRadius = 7
         bg.layer?.borderWidth = 0.5
-        bg.layer?.borderColor = NSColor.white.withAlphaComponent(0.15).cgColor
-        bg.appearance = NSAppearance(named: .vibrantDark)
+        bg.layer?.borderColor = NSColor.white.withAlphaComponent(0.1).cgColor
+        bg.shadow = { let s = NSShadow(); s.shadowBlurRadius = 10; s.shadowColor = NSColor.black.withAlphaComponent(0.5); s.shadowOffset = NSSize(width: 0, height: -2); return s }()
+        bg.appearance = NSAppearance(named: .darkAqua)
 
-        func tool(_ title: String, _ sym: String, _ sel: Selector, _ tip: String, primary: Bool = false) -> NSView {
-            let b = CaptureBarButton(title: title, symbol: sym, primary: primary, target: self, action: sel)
+        func btn(_ sym: String?, _ sel: Selector, _ tip: String, blue: Bool = true, glyph: CaptureBarButton.Glyph? = nil) -> NSView {
+            let b = CaptureBarButton(symbol: sym, glyph: glyph, fill: blue ? barBlue : barGray, target: self, action: sel)
             b.toolTip = tip
             return b
         }
-        func sep() -> NSView {
-            let v = NSBox(); v.boxType = .separator
-            v.translatesAutoresizingMaskIntoConstraints = false
-            v.heightAnchor.constraint(equalToConstant: 36).isActive = true
-            return v
-        }
         func field() -> NSTextField {
-            let f = NSTextField()
-            f.alignment = .center
-            f.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-            f.bezelStyle = .roundedBezel
-            f.focusRingType = .none
+            let f = SizeField()
             f.delegate = self
             f.target = self; f.action = #selector(sizeTyped(_:))
-            f.translatesAutoresizingMaskIntoConstraints = false
-            f.widthAnchor.constraint(equalToConstant: 58).isActive = true
             let nf = NumberFormatter(); nf.allowsFloats = false; nf.minimum = 4; nf.maximum = 20000
             f.formatter = nf
             return f
@@ -984,33 +1055,25 @@ final class OverlayView: NSView, NSTextFieldDelegate {
         let w = field(), h = field()
         wField = w; hField = h
         let times = NSTextField(labelWithString: "×")
-        times.textColor = .secondaryLabelColor
-        let sizeRow = NSStackView(views: [w, times, h])
-        sizeRow.spacing = 4
-        let sizeCaption = NSTextField(labelWithString: "Size (px)")
-        sizeCaption.font = .systemFont(ofSize: 10, weight: .medium)
-        sizeCaption.textColor = .secondaryLabelColor
-        let sizeBox = NSStackView(views: [sizeRow, sizeCaption])
-        sizeBox.orientation = .vertical
-        sizeBox.spacing = 3
+        times.font = .systemFont(ofSize: 14, weight: .semibold)
+        times.textColor = NSColor(white: 0.85, alpha: 1)
 
-        let stack = NSStackView(views: [
-            tool("Capture", "camera.fill", #selector(doCapture), "Open in the editor (Return or double-click)", primary: true),
-            tool("Scrolling", "arrow.up.and.down.text.horizontal", #selector(doScroll), "Scroll and stitch everything below (S)"),
-            sep(),
-            tool("Copy", "doc.on.doc", #selector(doCopy), "Copy to clipboard, skip the editor (⌘C)"),
-            tool("Grab Text", "text.viewfinder", #selector(doText), "Copy the text in this area (T)"),
-            tool("Pin", "pin", #selector(doPin), "Float it above all windows (P)"),
-            sep(),
-            sizeBox,
-            sep(),
-            tool("Redo", "arrow.counterclockwise", #selector(doReselect), "Select again (Esc)"),
-            tool("Cancel", "xmark", #selector(doCancel), "Cancel capture"),
-        ])
+        let image = btn("camera.fill", #selector(doCapture), "Image Capture — open in the editor (Return or double-click)")
+        let scrolling = btn(nil, #selector(doScroll), "Scrolling Capture (S)", glyph: .scrolling)
+        let copy = btn("doc.on.doc.fill", #selector(doCopy), "Copy to clipboard, skip the editor (⌘C)")
+        let text = btn("text.viewfinder", #selector(doText), "Grab Text — copy the text in this area (T)")
+        let pin = btn("pin.fill", #selector(doPin), "Pin — float it above all windows (P)")
+        let redo = btn("arrow.clockwise", #selector(doReselect), "Redo selection (Esc)", blue: false)
+        let cancel = btn("xmark", #selector(doCancel), "Cancel capture", blue: false)
+
+        let stack = NSStackView(views: [image, scrolling, copy, text, pin, w, times, h, redo, cancel])
         stack.orientation = .horizontal
         stack.alignment = .centerY
-        stack.spacing = 4
-        stack.edgeInsets = NSEdgeInsets(top: 6, left: 8, bottom: 6, right: 8)
+        stack.spacing = 6
+        stack.setCustomSpacing(12, after: pin)
+        stack.setCustomSpacing(4, after: w); stack.setCustomSpacing(4, after: times)
+        stack.setCustomSpacing(12, after: h)
+        stack.edgeInsets = NSEdgeInsets(top: 6, left: 6, bottom: 6, right: 6)
         stack.translatesAutoresizingMaskIntoConstraints = false
         bg.addSubview(stack)
         NSLayoutConstraint.activate([
@@ -1066,28 +1129,32 @@ final class OverlayView: NSView, NSTextFieldDelegate {
     @objc func doReselect() { session.reselect() }
 }
 
-/// Icon-over-label button used in the capture toolbar.
+/// Square button in the capture toolbar: a filled tile with a white icon (Snagit's look).
 final class CaptureBarButton: NSControl {
-    private let title: String
+    enum Glyph { case scrolling, done }
     private let symbol: NSImage?
-    private let primary: Bool
+    private let glyph: Glyph?
+    private let fill: NSColor
+    private let title: String?
     private var hovering = false { didSet { needsDisplay = true } }
     private var pressed = false { didSet { needsDisplay = true } }
 
-    init(title: String, symbol: String, primary: Bool, target: AnyObject, action: Selector) {
+    init(symbol: String?, glyph: Glyph? = nil, title: String? = nil, fill: NSColor, target: AnyObject, action: Selector, size: NSSize = NSSize(width: 50, height: 42)) {
+        self.symbol = symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil)?.withSymbolConfiguration(.init(pointSize: 19, weight: .semibold)) }
+        self.glyph = glyph
+        self.fill = fill
         self.title = title
-        self.symbol = NSImage(systemSymbolName: symbol, accessibilityDescription: title)?
-            .withSymbolConfiguration(.init(pointSize: 17, weight: .medium))
-        self.primary = primary
-        super.init(frame: NSRect(x: 0, y: 0, width: 66, height: 52))
+        var sz = size
+        if let title { sz.width = (title as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 14, weight: .semibold)]).width + 48 }
+        super.init(frame: NSRect(origin: .zero, size: sz))
         self.target = target; self.action = action
         translatesAutoresizingMaskIntoConstraints = false
-        widthAnchor.constraint(equalToConstant: max(60, (title as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11, weight: .medium)]).width + 18)).isActive = true
-        heightAnchor.constraint(equalToConstant: 52).isActive = true
-        setAccessibilityRole(.button); setAccessibilityLabel(title)
+        widthAnchor.constraint(equalToConstant: sz.width).isActive = true
+        heightAnchor.constraint(equalToConstant: sz.height).isActive = true
+        setAccessibilityRole(.button)
     }
     required init?(coder: NSCoder) { fatalError() }
-    override var isFlipped: Bool { true }
+    override var isFlipped: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func updateTrackingAreas() {
         trackingAreas.forEach(removeTrackingArea)
@@ -1100,23 +1167,96 @@ final class CaptureBarButton: NSControl {
         pressed = false
         if bounds.contains(convert(event.locationInWindow, from: nil)), let action { NSApp.sendAction(action, to: target, from: self) }
     }
+
     override func draw(_ dirtyRect: NSRect) {
-        let r = bounds.insetBy(dx: 1, dy: 2)
-        let bgPath = NSBezierPath(roundedRect: r, xRadius: 8, yRadius: 8)
-        if primary { accent.withAlphaComponent(pressed ? 0.8 : 1).setFill(); bgPath.fill() }
-        else if hovering || pressed { NSColor.white.withAlphaComponent(pressed ? 0.22 : 0.12).setFill(); bgPath.fill() }
-        let fg = NSColor.white
-        if let img = symbol {
-            let tinted = NSImage(size: img.size, flipped: false) { rect in
-                img.draw(in: rect); fg.set(); rect.fill(using: .sourceAtop); return true
+        let r = bounds
+        let tile = NSBezierPath(roundedRect: r, xRadius: 4, yRadius: 4)
+        var c = fill
+        if pressed { c = c.blended(withFraction: 0.2, of: .black) ?? c } else if hovering { c = c.blended(withFraction: 0.15, of: .white) ?? c }
+        c.setFill(); tile.fill()
+
+        switch glyph {
+        case .scrolling:
+            // Dashed frame with a camera, plus lighter bands with arrows to the right and below.
+            NSGraphicsContext.saveGraphicsState(); tile.addClip()
+            NSColor.white.withAlphaComponent(0.16).setFill()
+            NSBezierPath(rect: CGRect(x: r.maxX - 14, y: 0, width: 14, height: r.height)).fill()
+            NSBezierPath(rect: CGRect(x: 0, y: 0, width: r.maxX - 14, height: 12)).fill()
+            NSGraphicsContext.restoreGraphicsState()
+            let frame = CGRect(x: 9, y: 15, width: 24, height: 19)
+            let dash = NSBezierPath(rect: frame); dash.lineWidth = 1.6; dash.setLineDash([3, 2], count: 2, phase: 0)
+            NSColor.white.setStroke(); dash.stroke()
+            if let cam = NSImage(systemSymbolName: "camera.fill", accessibilityDescription: nil)?.withSymbolConfiguration(.init(pointSize: 10, weight: .bold)) {
+                drawTinted(cam, in: frame.insetBy(dx: 5, dy: 4))
             }
-            let box = CGRect(x: bounds.midX - 12, y: 7, width: 24, height: 22)
-            let k = min(box.width / img.size.width, box.height / img.size.height, 1)
-            let s = CGSize(width: img.size.width * k, height: img.size.height * k)
-            tinted.draw(in: CGRect(x: box.midX - s.width / 2, y: box.midY - s.height / 2, width: s.width, height: s.height))
+            arrow(from: CGPoint(x: r.maxX - 11, y: frame.midY), to: CGPoint(x: r.maxX - 3, y: frame.midY))
+            arrow(from: CGPoint(x: frame.midX, y: 11), to: CGPoint(x: frame.midX, y: 3))
+        case .done:
+            NSColor.white.setFill()
+            NSBezierPath(roundedRect: CGRect(x: 14, y: r.midY - 6, width: 12, height: 12), xRadius: 2, yRadius: 2).fill()
+        case nil:
+            if let s = symbol { drawTinted(s, in: CGRect(x: r.midX - 12, y: r.midY - 11, width: 24, height: 22)) }
         }
-        let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 11, weight: primary ? .semibold : .medium), .foregroundColor: fg]
-        let ts = (title as NSString).size(withAttributes: attrs)
-        (title as NSString).draw(at: CGPoint(x: bounds.midX - ts.width / 2, y: 33), withAttributes: attrs)
+        if let title {
+            let a: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 14, weight: .semibold), .foregroundColor: NSColor.white]
+            let ts = (title as NSString).size(withAttributes: a)
+            (title as NSString).draw(at: CGPoint(x: 34, y: r.midY - ts.height / 2), withAttributes: a)
+        }
+    }
+
+    private func drawTinted(_ img: NSImage, in box: CGRect) {
+        let k = min(box.width / img.size.width, box.height / img.size.height, 1)
+        let s = CGSize(width: img.size.width * k, height: img.size.height * k)
+        let tinted = NSImage(size: img.size, flipped: false) { rect in img.draw(in: rect); NSColor.white.set(); rect.fill(using: .sourceAtop); return true }
+        tinted.draw(in: CGRect(x: box.midX - s.width / 2, y: box.midY - s.height / 2, width: s.width, height: s.height))
+    }
+
+    private func arrow(from a: CGPoint, to b: CGPoint) {
+        NSColor.white.set()
+        let p = NSBezierPath(); p.lineWidth = 1.8; p.lineCapStyle = .round
+        p.move(to: a); p.line(to: b); p.stroke()
+        let ang = atan2(b.y - a.y, b.x - a.x), l: CGFloat = 3.6
+        let head = NSBezierPath()
+        head.move(to: CGPoint(x: b.x + cos(ang) * 1.5, y: b.y + sin(ang) * 1.5))
+        head.line(to: CGPoint(x: b.x - cos(ang - 0.7) * l, y: b.y - sin(ang - 0.7) * l))
+        head.line(to: CGPoint(x: b.x - cos(ang + 0.7) * l, y: b.y - sin(ang + 0.7) * l))
+        head.close(); head.fill()
+    }
+}
+
+/// Dark, vertically centred number box for the W × H fields.
+final class SizeField: NSTextField {
+    init() {
+        super.init(frame: NSRect(x: 0, y: 0, width: 54, height: 26))
+        cell = SizeFieldCell(textCell: "")
+        isEditable = true; isSelectable = true
+        isBordered = false; drawsBackground = true
+        backgroundColor = NSColor(srgbRed: 0.08, green: 0.08, blue: 0.09, alpha: 1)
+        textColor = .white
+        alignment = .center
+        font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+        focusRingType = .none
+        wantsLayer = true
+        layer?.cornerRadius = 3
+        layer?.borderWidth = 1
+        layer?.borderColor = NSColor(white: 0.45, alpha: 1).cgColor
+        translatesAutoresizingMaskIntoConstraints = false
+        widthAnchor.constraint(equalToConstant: 54).isActive = true
+        heightAnchor.constraint(equalToConstant: 26).isActive = true
+    }
+    required init?(coder: NSCoder) { fatalError() }
+}
+
+final class SizeFieldCell: NSTextFieldCell {
+    private func centered(_ r: NSRect) -> NSRect {
+        let h = cellSize(forBounds: r).height
+        return NSRect(x: r.minX, y: r.minY + (r.height - h) / 2, width: r.width, height: h)
+    }
+    override func drawingRect(forBounds r: NSRect) -> NSRect { centered(super.drawingRect(forBounds: r)) }
+    override func select(withFrame r: NSRect, in v: NSView, editor t: NSText, delegate d: Any?, start s: Int, length l: Int) {
+        super.select(withFrame: centered(r), in: v, editor: t, delegate: d, start: s, length: l)
+    }
+    override func edit(withFrame r: NSRect, in v: NSView, editor t: NSText, delegate d: Any?, event e: NSEvent?) {
+        super.edit(withFrame: centered(r), in: v, editor: t, delegate: d, event: e)
     }
 }
