@@ -8,7 +8,7 @@ import Vision
 
 enum Tool: Int, CaseIterable {
     case select, arrow, line, rect, ellipse, pen, highlight, text, callout, step, blur, spotlight, crop,
-         magnify, redact, softblur, stamp, eyedropper
+         magnify, redact, softblur, stamp, eyedropper, edittext
     // Not in the toolbar: objects created by capture / paste.
     case cursor = 100, image = 101
 
@@ -34,6 +34,7 @@ enum Tool: Int, CaseIterable {
         case .softblur: return "drop.halffull"
         case .stamp: return "face.smiling"
         case .eyedropper: return "eyedropper"
+        case .edittext: return "character.textbox"
         case .cursor: return "cursorarrow"
         case .image: return "photo"
         }
@@ -58,6 +59,7 @@ enum Tool: Int, CaseIterable {
         case .softblur: return "Blur"
         case .stamp: return "Stamp"
         case .eyedropper: return "Color Picker"
+        case .edittext: return "Edit Text"
         case .cursor: return "Mouse Cursor"
         case .image: return "Image"
         }
@@ -68,7 +70,7 @@ enum Tool: Int, CaseIterable {
         case .ellipse: return "e"; case .pen: return "p"; case .highlight: return "h"; case .text: return "t"
         case .callout: return "k"; case .step: return "n"; case .blur: return "x"; case .spotlight: return "s"
         case .crop: return "c"; case .magnify: return "m"; case .redact: return "d"; case .softblur: return "b"
-        case .stamp: return "g"; case .eyedropper: return "i"; default: return ""
+        case .stamp: return "g"; case .eyedropper: return "i"; case .edittext: return "w"; default: return ""
         }
     }
     var hint: String {
@@ -88,6 +90,7 @@ enum Tool: Int, CaseIterable {
         case .softblur: return "Drag over an area to blur it"
         case .stamp: return "Click to place the stamp chosen on the right"
         case .eyedropper: return "Click anywhere on the image to pick its color"
+        case .edittext: return "Click text in the screenshot to retype it in the same font · empty text erases it"
         case .cursor, .image: return ""
         }
     }
@@ -109,12 +112,20 @@ struct Annotation {
     var text: String = ""
     var number: Int = 0
     var image: NSImage?
+    /// Font override (family/weight/size). nil = the default bold system font sized by `width`.
+    var fontSpec: FontSpec?
+    /// Edit Text: rebuilt background that hides the original text, and where it goes (points).
+    var patch: NSImage?
+    var patchRect: CGRect = .zero
+    var bgColor: NSColor?
 
     var rect: CGRect {
         CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(a.x - b.x), height: abs(a.y - b.y))
     }
 
-    var font: NSFont { .systemFont(ofSize: 10 + width * 3, weight: .bold) }
+    var fontSize: CGFloat { fontSpec?.size ?? (10 + width * 3) }
+    var font: NSFont { fontSpec?.font(fontSize) ?? .systemFont(ofSize: fontSize, weight: .bold) }
+    var textRect: CGRect { CGRect(origin: a, size: ((text.isEmpty ? " " : text) as NSString).size(withAttributes: [.font: font])) }
     var stepRadius: CGFloat { 10 + width * 2.2 }
     var stampSize: CGFloat { 18 + width * 4 }
     var calloutPad: CGFloat { font.pointSize * 0.55 }
@@ -134,6 +145,8 @@ struct Annotation {
         case .text:
             let s = (text as NSString).size(withAttributes: [.font: font])
             return CGRect(origin: a, size: s)
+        case .edittext:
+            return text.isEmpty ? patchRect : textRect.union(patchRect)
         case .callout:
             return calloutBox
         case .step:
@@ -190,6 +203,12 @@ struct Annotation {
         a.x += dx; a.y += dy; b.x += dx; b.y += dy
         points = points.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
     }
+
+    /// Move with the image (crop, canvas resize): unlike a user drag, the Edit Text patch goes along too.
+    mutating func translate(_ dx: CGFloat, _ dy: CGFloat) {
+        offset(dx, dy)
+        patchRect = patchRect.offsetBy(dx: dx, dy: dy)
+    }
 }
 
 func distance(_ p: CGPoint, _ a: CGPoint, _ b: CGPoint) -> CGFloat {
@@ -206,6 +225,9 @@ final class ImageDoc {
     let scale: CGFloat
     var items: [Annotation] = []
     var nextStep = 1
+    /// Text lines found in the base image (Edit Text); nil until detected.
+    var textLines: [TextLine]?
+    var detectingText = false
     private(set) var baseImage: NSImage
     private var pixCache: [String: NSImage] = [:]
     private let ci = CIContext()
@@ -234,6 +256,7 @@ final class ImageDoc {
         base = img
         baseImage = NSImage(cgImage: img, size: size)
         pixCache = [:]
+        textLines = nil
         hasAlpha = computeHasAlpha()
     }
 
@@ -321,7 +344,7 @@ enum Renderer {
         if let c = clip { all = all.filter { $0.tool == .spotlight || $0.paintBounds.intersects(c) } }
 
         // Pixelation / blur / redaction sit on the image itself, beneath spotlight dimming and other marks.
-        for a in all where a.tool == .blur || a.tool == .softblur || a.tool == .redact { draw(a, doc: doc) }
+        for a in all where [.blur, .softblur, .redact, .edittext].contains(a.tool) { draw(a, doc: doc) }
 
         // Spotlights: one dim layer with every spotlight punched out, drawn beneath other annotations.
         let spots = all.filter { $0.tool == .spotlight }
@@ -339,7 +362,7 @@ enum Renderer {
             cg.endTransparencyLayer()
             cg.restoreGState()
         }
-        for a in all where ![.spotlight, .blur, .softblur, .redact].contains(a.tool) { draw(a, doc: doc) }
+        for a in all where ![.spotlight, .blur, .softblur, .redact, .edittext].contains(a.tool) { draw(a, doc: doc) }
     }
 
     static func shadow() -> NSShadow {
@@ -348,6 +371,13 @@ enum Renderer {
         s.shadowBlurRadius = 3
         s.shadowOffset = NSSize(width: 0, height: -1)
         return s
+    }
+
+    /// The rebuilt background that hides the original text of an Edit Text item.
+    static func drawPatch(_ a: Annotation) {
+        guard let p = a.patch else { return }
+        p.draw(in: a.patchRect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true,
+               hints: [.interpolation: NSImageInterpolation.none.rawValue])
     }
 
     static func contrasting(_ c: NSColor) -> NSColor { c.luminance > 0.7 ? .black : .white }
@@ -392,6 +422,9 @@ enum Renderer {
             s.shadowBlurRadius = 3
             s.shadowOffset = .zero
             (a.text as NSString).draw(at: a.a, withAttributes: [.font: a.font, .foregroundColor: c, .shadow: s])
+        case .edittext:
+            drawPatch(a)
+            (a.text as NSString).draw(at: a.a, withAttributes: [.font: a.font, .foregroundColor: c])
         case .callout:
             let box = a.calloutBox
             shadow().set()
@@ -533,6 +566,8 @@ final class CanvasView: NSView, NSTextFieldDelegate {
     var tool: Tool = .arrow {
         didSet {
             if tool != .crop { cropRect = nil }
+            hoverLine = nil
+            if tool == .edittext { detectTextIfNeeded() }
             window?.invalidateCursorRects(for: self)
             needsDisplay = true
         }
@@ -551,6 +586,10 @@ final class CanvasView: NSView, NSTextFieldDelegate {
     private var textPoint: CGPoint = .zero
     private var textTool: Tool = .text
     private var editingID: UUID?
+    /// Edit Text: the item was created by this click and hasn't been changed yet.
+    private var editingFresh = false
+    private var originalText = ""
+    private var hoverLine: Int?
 
     init(doc: ImageDoc) {
         self.doc = doc
@@ -590,8 +629,74 @@ final class CanvasView: NSView, NSTextFieldDelegate {
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect], owner: self))
+    }
+
+    override func mouseMoved(with e: NSEvent) {
+        guard tool == .edittext, let lines = doc.textLines else { return }
+        let p = convert(e.locationInWindow, from: nil)
+        let h = lineIndex(at: p, in: lines)
+        if h != hoverLine { hoverLine = h; needsDisplay = true }
+    }
+
+    // MARK: Edit Text
+
+    /// Find the text in the image (once per base image) so Edit Text can outline it.
+    func detectTextIfNeeded() {
+        guard doc.textLines == nil, !doc.detectingText else { return }
+        doc.detectingText = true
+        controller?.showStatus("Finding text…")
+        let base = doc.base
+        TextDetect.lines(in: base, scale: doc.scale) { [weak self] lines in
+            guard let self else { return }
+            self.doc.detectingText = false
+            guard self.doc.base === base else { return }
+            self.doc.textLines = lines
+            self.controller?.showStatus(lines.isEmpty ? "No text found in this image" : nil)
+            self.needsDisplay = true
+        }
+    }
+
+    /// Debug (--snapshot-editor): start Edit Text on line `n`, optionally typing new text.
+    func debugEditLine(_ n: Int, text: String?) {
+        guard let lines = doc.textLines, n < lines.count else { return }
+        beginEditText(lines[n])
+        if let t = text, let tf = textField { tf.stringValue = t; resizeField(tf) }
+    }
+
+    private func lineIndex(at p: CGPoint, in lines: [TextLine]) -> Int? {
+        let hits = lines.indices.filter { lines[$0].rect.insetBy(dx: -3, dy: -3).contains(p) }
+        return hits.min { lines[$0].rect.width * lines[$0].rect.height < lines[$1].rect.width * lines[$1].rect.height }
+    }
+
+    /// Lines not already replaced by an Edit Text item.
+    private func isEdited(_ l: TextLine) -> Bool {
+        doc.items.contains { $0.tool == .edittext && $0.patchRect.intersects(l.rect.insetBy(dx: l.rect.width * 0.2, dy: l.rect.height * 0.3)) }
+    }
+
+    private func beginEditText(_ line: TextLine) {
+        guard let m = TextMatcher.match(base: doc.base, scale: doc.scale, line: line) else {
+            NSSound.beep()
+            controller?.showStatus("Couldn't separate that text from its background")
+            return
+        }
+        controller?.pushUndo()
+        var a = Annotation(tool: .edittext, a: m.origin, b: m.origin, color: m.color, width: strokeWidth)
+        a.text = m.text
+        a.fontSpec = m.spec
+        a.patch = m.patch
+        a.patchRect = m.patchRect
+        a.bgColor = m.background
+        doc.items.append(a)
+        editText(a, fresh: true)
+        controller?.showStatus("Matched \(m.spec.familyName) \(m.spec.weightName), \(String(format: "%.1f", m.spec.size ?? 0)) pt")
+    }
+
     override func resetCursorRects() {
-        addCursorRect(bounds, cursor: tool == .select ? .arrow : ([.text, .callout].contains(tool) ? .iBeam : .crosshair))
+        addCursorRect(bounds, cursor: tool == .select ? .arrow : ([.text, .callout, .edittext].contains(tool) ? .iBeam : .crosshair))
         if let a = selectedItem {
             for h in a.handles {
                 let s = 10 / magnification
@@ -626,6 +731,20 @@ final class CanvasView: NSView, NSTextFieldDelegate {
                 NSColor.white.setFill(); NSBezierPath(ovalIn: hr).fill()
                 let ring = NSBezierPath(ovalIn: hr); ring.lineWidth = 1.5 / m
                 NSColor.systemBlue.setStroke(); ring.stroke()
+            }
+        }
+
+        if let id = editingID, let a = doc.items.first(where: { $0.id == id }), a.tool == .edittext { Renderer.drawPatch(a) }
+
+        if tool == .edittext, textField == nil, let lines = doc.textLines {
+            let m = magnification
+            for (i, l) in lines.enumerated() where !isEdited(l) {
+                let r = l.rect.insetBy(dx: -3, dy: -2)
+                let p = NSBezierPath(roundedRect: r, xRadius: 3, yRadius: 3)
+                p.lineWidth = (i == hoverLine ? 2 : 1) / m
+                if i == hoverLine { NSColor.systemBlue.withAlphaComponent(0.12).setFill(); p.fill() }
+                else { p.setLineDash([4 / m, 3 / m], count: 2, phase: 0) }
+                NSColor.systemBlue.withAlphaComponent(i == hoverLine ? 1 : 0.7).setStroke(); p.stroke()
             }
         }
 
@@ -701,7 +820,7 @@ final class CanvasView: NSView, NSTextFieldDelegate {
         let loose = tool == .select
         if tool != .crop, tool != .eyedropper, let hit = doc.items.last(where: { $0.hit(p, loose: loose) }),
            loose || hit.tool == tool || hit.id == selected || [.cursor, .image].contains(hit.tool) {
-            if [.text, .callout].contains(hit.tool), e.clickCount == 2 || ([.text, .callout].contains(tool) && hit.tool == tool) {
+            if [.text, .callout, .edittext].contains(hit.tool), e.clickCount == 2 || ([.text, .callout, .edittext].contains(tool) && hit.tool == tool) {
                 editText(hit); return
             }
             if ![.step, .stamp].contains(tool) || hit.tool == tool {
@@ -718,6 +837,11 @@ final class CanvasView: NSView, NSTextFieldDelegate {
             selected = nil
         case .text, .callout:
             beginText(at: p, tool: tool)
+        case .edittext:
+            selected = nil
+            if let lines = doc.textLines, let i = lineIndex(at: p, in: lines) { hoverLine = nil; beginEditText(lines[i]) }
+            else if doc.textLines == nil { detectTextIfNeeded() }
+            else { NSSound.beep() }
         case .step:
             controller?.pushUndo()
             var a = Annotation(tool: .step, a: p, b: p, color: color, width: strokeWidth)
@@ -821,7 +945,7 @@ final class CanvasView: NSView, NSTextFieldDelegate {
         case 51, 117: deleteSelected(); return
         case 36, 76:
             if cropRect != nil { controller?.applyCrop() }
-            else if let a = selectedItem, [.text, .callout].contains(a.tool) { editText(a) }
+            else if let a = selectedItem, [.text, .callout, .edittext].contains(a.tool) { editText(a) }
             return
         case 53:
             if cropRect != nil { cropRect = nil } else { selected = nil }
@@ -877,18 +1001,19 @@ final class CanvasView: NSView, NSTextFieldDelegate {
 
     private func beginText(at p: CGPoint, tool t: Tool, existing: Annotation? = nil) {
         textTool = t
-        let w = existing?.width ?? strokeWidth
-        let font = NSFont.systemFont(ofSize: 10 + w * 3, weight: .bold)
+        var proto = existing ?? Annotation(tool: t, a: p, b: p, color: color, width: strokeWidth)
+        if existing == nil { proto.fontSpec = controller?.newTextFont }
+        let font = proto.font
         let pad: CGFloat = t == .callout ? font.pointSize * 0.55 : 0
-        let tf = NSTextField(frame: NSRect(x: p.x + pad - 2, y: p.y + pad * 0.65 - 1, width: 160, height: ceil(font.pointSize * 1.3) + 2))
+        let tf = NSTextField(frame: NSRect(x: p.x + pad - 2, y: p.y + pad * 0.65 - 1, width: 160, height: ceil(font.ascender - font.descender + font.leading) + 2))
         tf.font = font
-        let c = existing?.color ?? color
+        let c = proto.color
         tf.textColor = t == .callout ? Renderer.contrasting(c) : c
-        tf.backgroundColor = t == .callout ? c : NSColor.white.withAlphaComponent(0.85)
+        tf.backgroundColor = t == .callout ? c : (t == .edittext ? .clear : NSColor.white.withAlphaComponent(0.85))
         tf.stringValue = existing?.text ?? ""
         tf.placeholderString = "Type here"
         tf.isBordered = false
-        tf.drawsBackground = true
+        tf.drawsBackground = t != .edittext
         tf.focusRingType = .none
         tf.delegate = self
         tf.cell?.isScrollable = true
@@ -899,8 +1024,10 @@ final class CanvasView: NSView, NSTextFieldDelegate {
         window?.makeFirstResponder(tf)
     }
 
-    private func editText(_ a: Annotation) {
+    private func editText(_ a: Annotation, fresh: Bool = false) {
         editingID = a.id
+        editingFresh = fresh
+        originalText = a.text
         selected = nil
         beginText(at: a.a, tool: a.tool, existing: a)
         needsDisplay = true
@@ -924,18 +1051,31 @@ final class CanvasView: NSView, NSTextFieldDelegate {
         let text = tf.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         tf.removeFromSuperview()
         if let id = editingID, let i = doc.items.firstIndex(where: { $0.id == id }) {
-            controller?.pushUndo()
-            if text.isEmpty { doc.items.remove(at: i) } else { doc.items[i].text = text; selected = id }
+            let edit = doc.items[i].tool == .edittext
+            if edit && editingFresh && text == originalText {
+                // Clicked text but didn't change it: leave the screenshot as it was.
+                controller?.dropLastUndo()
+                doc.items.remove(at: i)
+            } else if text != originalText {
+                if !editingFresh { controller?.pushUndo() }
+                if text.isEmpty && !edit { doc.items.remove(at: i) }
+                else { doc.items[i].text = text; selected = id }   // empty Edit Text = erased
+            } else {
+                selected = id
+            }
         } else if !text.isEmpty {
             controller?.pushUndo()
             var a = Annotation(tool: textTool, a: textPoint, b: textPoint, color: color, width: strokeWidth)
+            a.fontSpec = controller?.newTextFont
             a.text = text
             doc.items.append(a)
             selected = a.id
         }
         editingID = nil
+        editingFresh = false
         window?.makeFirstResponder(self)
         needsDisplay = true
+        controller?.updateStatus()
     }
 }
 
@@ -1275,6 +1415,14 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
     private var currentTool: Tool = .arrow
     private var currentColor: NSColor = .systemRed
     private var currentWidth: CGFloat = 5
+    private var note: String?
+    /// Font for new Text / Callout items (nil = bold system font sized by the slider).
+    var newTextFont: FontSpec?
+    var fontBox: NSStackView!
+    var familyPopup: NSPopUpButton!
+    var weightPopup: NSPopUpButton!
+    var sizeField: NSTextField!
+    var sizeStepper: NSStepper!
 
     init?(url: URL, extras: [Annotation] = [], preloaded: ImageDoc? = nil) {
         guard preloaded != nil || ImageDoc(url: url) != nil else { return nil }
@@ -1359,7 +1507,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         let createB = NavButton(label: "Create", symbol: "plus.circle.fill", target: self, action: #selector(showCreateMenu(_:)))
         createB.toolTip = "New image from the clipboard or a blank canvas"
 
-        let order: [Tool] = [.select, .arrow, .text, .callout, .rect, .step, .highlight, .softblur, .redact, .magnify, .stamp, .crop]
+        let order: [Tool] = [.select, .arrow, .text, .edittext, .callout, .rect, .step, .highlight, .softblur, .redact, .magnify, .stamp, .crop]
         toolButtons = order.map { ToolButton(tool: $0, label: EditorWindowController.shortLabel($0), target: self, action: #selector(toolClicked(_:))) }
         moreButton = ToolButton(tool: .line, label: "More", target: self, action: #selector(showMoreTools(_:)))
         moreButton.symbol = ToolButton.symbolImage("ellipsis.circle")
@@ -1463,6 +1611,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
             stylesTitle, stylesGrid,
             divider(), sectionLabel("COLOR"), swRow1, swRow2,
             sectionLabel("THICKNESS / SIZE"), widthRow,
+            makeFontBox(),
             cropButton, cursorButton,
         ])
         propsPage.orientation = .vertical; propsPage.alignment = .leading; propsPage.spacing = 8
@@ -1635,6 +1784,100 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         return b
     }
 
+    private func makeFontBox() -> NSView {
+        familyPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        familyPopup.controlSize = .small
+        familyPopup.target = self; familyPopup.action = #selector(fontFamilyChanged(_:))
+        for f in FontSpec.common { familyPopup.addItem(withTitle: FontSpec(family: f, weight: 0).familyName) }
+        familyPopup.menu?.addItem(.separator())
+        let common = Set(FontSpec.common.compactMap { if case .named(let n) = $0 { return n } else { return nil } })
+        for name in NSFontManager.shared.availableFontFamilies where !common.contains(name) && !name.hasPrefix(".") {
+            familyPopup.addItem(withTitle: name)
+        }
+        familyPopup.translatesAutoresizingMaskIntoConstraints = false
+        familyPopup.widthAnchor.constraint(equalToConstant: 220).isActive = true
+
+        weightPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        weightPopup.controlSize = .small
+        weightPopup.addItems(withTitles: FontSpec.weights.map { $0.0 })
+        weightPopup.target = self; weightPopup.action = #selector(fontWeightChanged(_:))
+        weightPopup.translatesAutoresizingMaskIntoConstraints = false
+        weightPopup.widthAnchor.constraint(equalToConstant: 120).isActive = true
+
+        sizeField = NSTextField(string: "25")
+        sizeField.controlSize = .small
+        sizeField.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        sizeField.alignment = .right
+        sizeField.target = self; sizeField.action = #selector(fontSizeTyped(_:))
+        sizeField.translatesAutoresizingMaskIntoConstraints = false
+        sizeField.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        sizeStepper = NSStepper()
+        sizeStepper.controlSize = .small
+        sizeStepper.minValue = 4; sizeStepper.maxValue = 400; sizeStepper.increment = 1; sizeStepper.valueWraps = false
+        sizeStepper.target = self; sizeStepper.action = #selector(fontSizeStepped(_:))
+        let pt = NSTextField(labelWithString: "pt"); pt.font = .systemFont(ofSize: 11); pt.textColor = .secondaryLabelColor
+        let row = NSStackView(views: [weightPopup, sizeField, sizeStepper, pt]); row.spacing = 4
+
+        fontBox = NSStackView(views: [sectionLabel("FONT"), familyPopup, row])
+        fontBox.orientation = .vertical; fontBox.alignment = .leading; fontBox.spacing = 6
+        fontBox.isHidden = true
+        return fontBox
+    }
+
+    /// The text item the font controls act on, if any.
+    private var fontTarget: Annotation? {
+        if let a = canvas.selectedItem, [.text, .callout, .edittext].contains(a.tool) { return a }
+        return nil
+    }
+
+    private var shownFont: FontSpec {
+        if let a = fontTarget { var s = a.fontSpec ?? FontSpec(family: .system, weight: NSFont.Weight.bold.rawValue); s.size = a.fontSize; return s }
+        var s = newTextFont ?? FontSpec(family: .system, weight: NSFont.Weight.bold.rawValue)
+        s.size = s.size ?? (10 + currentWidth * 3)
+        return s
+    }
+
+    private func syncFontControls() {
+        guard fontBox != nil else { return }
+        fontBox.isHidden = fontTarget == nil && ![.text, .callout].contains(currentTool)
+        guard !fontBox.isHidden else { return }
+        let s = shownFont
+        if familyPopup.itemTitles.contains(s.familyName) { familyPopup.selectItem(withTitle: s.familyName) }
+        else { familyPopup.insertItem(withTitle: s.familyName, at: 0); familyPopup.selectItem(at: 0) }
+        weightPopup.selectItem(withTitle: s.weightName)
+        let size = s.size ?? 25
+        sizeField.stringValue = size == size.rounded() ? "\(Int(size))" : String(format: "%.1f", size)
+        sizeStepper.doubleValue = Double(size)
+    }
+
+    private func applyFont(_ change: (inout FontSpec) -> Void) {
+        var s = shownFont
+        change(&s)
+        if fontTarget != nil {
+            modifySelected { $0.fontSpec = s }
+            canvas.needsDisplay = true
+        }
+        if [.text, .callout].contains(currentTool) || fontTarget?.tool != .edittext { newTextFont = s }
+        syncFontControls()
+        window?.makeFirstResponder(canvas)
+    }
+
+    @objc func fontFamilyChanged(_ p: NSPopUpButton) {
+        guard let title = p.titleOfSelectedItem else { return }
+        let fam = FontSpec.common.first { FontSpec(family: $0, weight: 0).familyName == title } ?? .named(title)
+        applyFont { $0.family = fam }
+    }
+    @objc func fontWeightChanged(_ p: NSPopUpButton) {
+        let w = FontSpec.weights[max(0, p.indexOfSelectedItem)].1
+        applyFont { $0.weight = w }
+    }
+    @objc func fontSizeTyped(_ f: NSTextField) {
+        let v = CGFloat(Double(f.stringValue.replacingOccurrences(of: ",", with: ".")) ?? 0)
+        guard v >= 4, v <= 400 else { syncFontControls(); return }
+        applyFont { $0.size = v }
+    }
+    @objc func fontSizeStepped(_ st: NSStepper) { applyFont { $0.size = CGFloat(st.doubleValue) } }
+
     private func sectionLabel(_ s: String) -> NSTextField {
         let l = NSTextField(labelWithString: s)
         l.font = .systemFont(ofSize: 10, weight: .semibold)
@@ -1748,8 +1991,10 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         }
         if t != .eyedropper { toolBeforePicker = t }
         cropButton.isHidden = t != .crop
+        if t != .edittext { note = nil }
         rebuildStyles()
         updateStatus()
+        syncFontControls()
     }
 
     func setColor(_ c: NSColor) {
@@ -1767,7 +2012,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         widthSlider.doubleValue = Double(w)
         widthLabel.stringValue = "\(Int(w))"
         refreshStyleHighlight()
-        modifySelected { $0.width = w }
+        newTextFont?.size = nil   // the slider sizes new text again
+        modifySelected { $0.width = w; if $0.tool != .edittext { $0.fontSpec?.size = nil } }
     }
 
     func modifySelected(_ f: (inout Annotation) -> Void) {
@@ -1782,17 +2028,25 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         var parts = ["\(doc.base.width) × \(doc.base.height) px"]
         if let a = canvas.selectedItem { parts.append("Selected: \(a.tool.name) — drag to move, handles to resize, ⌫ to delete") }
         else { parts.append(canvas.tool.hint) }
+        if let n = note { parts.insert(n, at: 0) }
         if let f = flash { parts.insert(f, at: 0) }
         status.stringValue = parts.joined(separator: "   ·   ")
         zoomLabel.stringValue = "\(Int((scroll.magnification * 100).rounded()))%"
         cursorButton?.state = doc.items.contains { $0.tool == .cursor } ? .on : .off
+        syncFontControls()
     }
+
+    /// A message at the front of the status bar until replaced or cleared with nil.
+    func showStatus(_ s: String?) { note = s; updateStatus() }
 
     private func showFlash(_ s: String) {
         flash = "✓ " + s
         updateStatus()
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in self?.flash = nil; self?.updateStatus() }
     }
+
+    /// Forget the most recent undo step (an action that turned out to change nothing).
+    func dropLastUndo() { _ = undoStack.popLast() }
 
     func pushUndo() {
         undoStack.append(Snapshot(base: doc.base, items: doc.items, nextStep: doc.nextStep))
@@ -1823,7 +2077,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         pushUndo()
         if flatten { doc.items = [] }
         doc.setBase(img)
-        for i in doc.items.indices { doc.items[i].offset(offset.x, offset.y) }
+        for i in doc.items.indices { doc.items[i].translate(offset.x, offset.y) }
         canvas.selected = nil
         canvas.setFrameSize(doc.size)
         canvas.needsDisplay = true
@@ -1860,7 +2114,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         pushUndo()
         let ox = px.minX / doc.scale, oy = px.minY / doc.scale
         doc.setBase(cropped)
-        for i in doc.items.indices { doc.items[i].offset(-ox, -oy) }
+        for i in doc.items.indices { doc.items[i].translate(-ox, -oy) }
         canvas.cropRect = nil
         canvas.setFrameSize(doc.size)
         setTool(.arrow)
@@ -1878,7 +2132,11 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         // Coalesce a slider drag into one undo step.
         if canvas.selectedIndex != nil, NSApp.currentEvent?.type == .leftMouseDragged {
             currentWidth = w; canvas.strokeWidth = w; widthLabel.stringValue = "\(Int(w))"
-            if let i = canvas.selectedIndex { doc.items[i].width = w; canvas.needsDisplay = true }
+            if let i = canvas.selectedIndex {
+                doc.items[i].width = w
+                if doc.items[i].tool != .edittext { doc.items[i].fontSpec?.size = nil }
+                canvas.needsDisplay = true
+            }
             refreshStyleHighlight()
         } else {
             setWidth(w)

@@ -11,6 +11,8 @@ A fast, free screenshot and markup tool for macOS, inspired by the Snagit workfl
 - **Fast**: the capture screen appears in about 0.1 s and captures open in the editor in under 0.1 s.
 - **Window** (⌃⇧2) and **full screen** (⌃⇧3) capture, plus a 3-second delay.
 - **Editor**: Snagit-style layout (Editor / Library / Capture / Create tabs, tools across the top, Properties and Effects in the sidebar, recent captures along the bottom). Tools: arrow, text, callout, shapes, numbered steps, highlight, blur, pixelate, redact, spotlight, magnify, stamps, crop, color picker.
+- **Edit Text** (W): click any text in a screenshot and retype it. Snapmark finds the font, weight, size and color, erases the original over a rebuilt background, and draws your text to match. Leave it empty to erase the text.
+- **Fonts**: pick the family, weight and point size for text, callouts and edited text in the sidebar.
 - **Hide or show the mouse cursor** after capture.
 - **Grab Text**: on-device OCR copies all text in a capture.
 - **Pin**: float a screenshot above every window.

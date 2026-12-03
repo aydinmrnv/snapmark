@@ -24,6 +24,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             StitchTest.run(input: URL(fileURLWithPath: args[i + 1]), output: URL(fileURLWithPath: args[i + 2]))
             exit(0)
         }
+        if let i = args.firstIndex(of: "--test-edittext"), i + 1 < args.count {
+            TextEditTest.run(outDir: URL(fileURLWithPath: args[i + 1]))
+            exit(0)
+        }
         if let i = args.firstIndex(of: "--selftest"), i + 2 < args.count {
             SelfTest.run(input: URL(fileURLWithPath: args[i + 1]), output: URL(fileURLWithPath: args[i + 2]))
             exit(0)
@@ -40,9 +44,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Debug: open an image in the editor and render the window to a PNG.
             openEditor(URL(fileURLWithPath: args[i + 1]))
             let out = URL(fileURLWithPath: args[i + 2])
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            // Optional: SNAP_TOOL=<shortcut key> picks a tool; SNAP_EDITLINE=<n> starts Edit Text on line n.
+            let env = ProcessInfo.processInfo.environment
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                guard let ed = self.editor else { return }
+                ed.setTool(Tool.toolbar.first { $0.key == env["SNAP_TOOL"] } ?? .arrow)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 7) {
+                if let n = env["SNAP_EDITLINE"].flatMap(Int.init), let ed = self.editor { ed.canvas.debugEditLine(n, text: env["SNAP_TEXT"]) }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
                 if let ed = self.editor, let v = ed.window?.contentView {
-                    ed.setTool(.arrow)
                     v.layoutSubtreeIfNeeded()
                     if let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) {
                         v.cacheDisplay(in: v.bounds, to: rep)
